@@ -163,11 +163,45 @@ test("source registration is unique and dispose is idempotent", async (t) => {
   source.dispose();
   assert.throws(() => source.setStatus({ state: "connected" }), /disposed/);
   assert.deepEqual(await source.publish(envelope("disposed")), {
-    status: "rejected",
+    status: "retryable",
     code: "SOURCE_DISPOSED",
+    retryAfterMs: 5,
     message: "Mailbox source is disposed",
   });
   assert.equal(service.listSources().sources.length, 0);
+});
+
+test("source disposal during publish is retryable without committing a dedup marker", async (t) => {
+  let notifyStarted;
+  const started = new Promise((resolve) => { notifyStarted = resolve; });
+  let release;
+  const filterRuntime = {
+    available: true,
+    execute() {
+      notifyStarted();
+      return new Promise((resolve) => { release = () => resolve({ value: true }); });
+    },
+  };
+  const { service, repository } = createCore({ filterRuntime });
+  t.after(() => service.close());
+  const source = registerLark(service);
+  const subscription = await subscribe(service, "session-a");
+  await repository.transact((state) => {
+    const match = state.subscriptions[subscription.subscriptionId].match;
+    match.sourceInstance = "main";
+    match.filter = { version: 1, language: "javascript", source: "mail => true" };
+    return { value: true };
+  });
+  const pending = source.publish(envelope("dispose-during-filter"));
+  await started;
+  source.dispose();
+  release();
+  const result = await pending;
+  assert.equal(result.status, "retryable");
+  assert.equal(result.code, "SOURCE_DISPOSED");
+  assert.ok(result.retryAfterMs > 0);
+  assert.equal(repository.read((state) => Object.keys(state.dedup).length), 0);
+  assert.equal(deliveries(repository).length, 0);
 });
 
 test("envelope rejects routing, prompt, wake, and processing control fields", async (t) => {

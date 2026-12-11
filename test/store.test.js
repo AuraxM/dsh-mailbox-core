@@ -60,6 +60,28 @@ test("storage failure returns retryable and never pretends accepted", async (t) 
   assert.equal(retry.status, "accepted");
 });
 
+test("programming failures are rejected instead of becoming poison storage retries", async (t) => {
+  const { service, repository } = createCore();
+  t.after(() => service.close());
+  const source = registerLark(service);
+  await subscribe(service, "session-a");
+  const transact = repository.transact.bind(repository);
+  let failOnce = true;
+  repository.transact = (mutator) => {
+    if (failOnce) {
+      failOnce = false;
+      return Promise.reject(new TypeError("simulated transaction programming error"));
+    }
+    return transact(mutator);
+  };
+  const result = await source.publish(envelope("transaction-programming-error"));
+  assert.equal(result.status, "rejected");
+  assert.equal(result.code, "PUBLISH_INTERNAL_ERROR");
+  assert.equal(repository.read((state) => Object.keys(state.dedup).length), 0);
+  repository.transact = transact;
+  assert.equal((await source.publish(envelope("transaction-programming-error"))).status, "accepted");
+});
+
 test("concurrent publish, Subscription updates, and Delivery writes serialize without lost updates", async (t) => {
   const { service, repository } = createCore({ config: testConfig({ maxMails: 100, maxDeliveries: 200 }) });
   t.after(() => service.close());

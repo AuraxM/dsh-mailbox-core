@@ -178,7 +178,7 @@ test("Host adapter cleans per-Agent tools, timers, service, and Domain on teardo
   assert.equal(harness.activeTools.size, 0);
   assert.equal(harness.activeTimers.size, 0);
   assert.equal(harness.domain.closed, true);
-  assert.equal((await source.publish(envelope("after-teardown"))).status, "rejected");
+  assert.equal((await source.publish(envelope("after-teardown"))).status, "retryable");
 });
 
 test("Host startup removes already expired Mail while preserving its dedup marker", async () => {

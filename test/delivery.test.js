@@ -195,7 +195,7 @@ test("a followup failure after successful inject recovers through log reconcilia
   const delivery = deliveries(repository)[0];
   assert.equal(delivery.state, "delivered");
   assert.equal(delivery.injectionCount, 1);
-  assert.equal(delivery.attempts, 1);
+  assert.equal(delivery.attempts, 0);
   assert.equal(delivery.lastError, null);
 });
 
@@ -233,6 +233,41 @@ test("inject failures are bounded by maxInjectAttempts instead of retrying forev
   assert.equal(delivery.attempts, 2);
   assert.match(delivery.lastError, /simulated inject failure/);
   assert.ok(Object.values(repository.snapshot().batches).every((batch) => batch.state === "cancelled"));
+});
+
+test("successful reminders do not consume the consecutive injection failure budget", async (t) => {
+  const { service, repository } = createCore({ config: testConfig({ maxInjectAttempts: 2, retryBaseMs: 1 }) });
+  t.after(() => service.close());
+  const source = registerLark(service);
+  await subscribe(service, "session-a");
+  const agent = fakeAgent("session-a", "running");
+  service.attachAgent(agent);
+  await source.publish(envelope("reminder-failure-budget"));
+  await waitFor(() => deliveries(repository)[0]?.injectionCount === 1, "initial reminder delivery");
+  const deliveryId = deliveries(repository)[0].deliveryId;
+  const deferAgain = () => service.defer("session-a", {
+    deliveryId,
+    until: new Date(Date.now() + 15).toISOString(),
+  });
+
+  await deferAgain();
+  await waitFor(() => deliveries(repository)[0].injectionCount === 2, "second successful reminder");
+  const originalInject = agent.inject.bind(agent);
+  let failOnce = true;
+  agent.inject = (message) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("one transient reminder failure");
+    }
+    originalInject(message);
+  };
+  await deferAgain();
+  await waitFor(() => /transient reminder/.test(deliveries(repository)[0].lastError || ""), "transient failure record");
+  assert.equal(deliveries(repository)[0].state, "queued");
+  assert.equal(deliveries(repository)[0].attempts, 1);
+  await waitFor(() => deliveries(repository)[0].injectionCount === 3 && deliveries(repository)[0].state === "delivered", "reminder recovery");
+  assert.equal(deliveries(repository)[0].attempts, 0);
+  assert.equal(deliveries(repository)[0].lastError, null);
 });
 
 test("serialized inbox and user/message evidence reconciles a crash without duplicate injection", async (t) => {

@@ -45,7 +45,7 @@ function register(service, options = {}) {
     capabilities: { reply: false, threadContext: false },
     settings: schema,
     defaultConfig: { enabled: false, channels: [] },
-    validateConfig,
+    validateConfig: options.validateConfig || validateConfig,
     ...(options.validateSubscription ? { validateSubscription: options.validateSubscription } : {}),
     actions: options.actions || { authStatus: async () => ({ identities: [{ id: "test", available: true }] }) },
   });
@@ -139,6 +139,31 @@ test("source settings survive a repository reopen", async () => {
   await second.close();
 });
 
+test("invalid stored settings retain their revision so the user can repair them", async () => {
+  const first = createCore();
+  register(first.service);
+  await first.service.updateSourceConfig("test:main", { enabled: true, channels: ["oc_legacy"] }, 0);
+  await first.service.close();
+
+  const repository = new MailboxRepository({ global: first.global, now: Date.now });
+  const second = new AgentMailbox({ repository, config: normalizeConfig(), now: Date.now });
+  register(second, {
+    validateConfig(input) {
+      if (input.channels?.includes("oc_legacy")) throw new Error("legacy field no longer supported");
+      return validateConfig(input);
+    },
+  });
+  const key = "test:main";
+  const before = second.sourceAdminSnapshot().sources[0];
+  assert.equal(before.revision, 1);
+  assert.match(before.configError, /legacy field/);
+
+  const repaired = await second.updateSourceConfig(key, { enabled: false, channels: [] }, 1);
+  assert.equal(repaired.source.revision, 2);
+  assert.equal(repaired.source.configError, null);
+  await second.close();
+});
+
 test("a listener failure is surfaced without rolling back the saved config", async (t) => {
   const { service } = createCore();
   t.after(() => service.close());
@@ -146,6 +171,22 @@ test("a listener failure is surfaced without rolling back the saved config", asy
   source.onConfigChange(async () => { throw new Error("listener failed"); });
   const result = await service.updateSourceConfig("test:main", { enabled: true, channels: ["oc_a"] }, 0);
   assert.match(result.applyError, /listener failed/);
+  assert.equal(result.source.config.enabled, true);
+  assert.equal(result.source.status.state, "error");
+});
+
+test("a stuck settings listener times out without rolling back the saved config", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { service } = createCore();
+  t.after(() => service.close());
+  const source = register(service);
+  source.onConfigChange(() => new Promise(() => {}));
+  const pending = service.updateSourceConfig("test:main", { enabled: true, channels: ["oc_a"] }, 0);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(60000);
+  const result = await pending;
+  assert.match(result.applyError, /timed out after 60s/);
   assert.equal(result.source.config.enabled, true);
   assert.equal(result.source.status.state, "error");
 });
@@ -160,6 +201,10 @@ test("source scope validates subscriptions and warns for an existing out-of-scop
   });
   await assert.rejects(
     () => service.subscribe("session-a", { match: { sourceId: "test", conversationIds: ["oc_blocked"] } }),
+    (error) => error.code === "MATCH_SCOPE_INVALID" && /outside/.test(error.message),
+  );
+  await assert.rejects(
+    () => service.subscribe("session-a", { match: { conversationIds: ["oc_blocked"] } }),
     (error) => error.code === "MATCH_SCOPE_INVALID" && /outside/.test(error.message),
   );
   const valid = await service.subscribe("session-a", { match: { sourceId: "test", conversationIds: ["oc_ok"] } });
